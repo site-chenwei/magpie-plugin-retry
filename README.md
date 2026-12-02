@@ -57,6 +57,16 @@ magpie provider test retry
 
 ## 配置
 
+### 在 Magpie 界面配置
+
+打开 Magpie 的 **Plugins** 页面，在已安装的 **Model Retry** 一行点 **Options**，即可在
+JSON 编辑器里修改本插件的选项并保存。本包的 `package.json` 已声明 `magpie.options`
+示例，因此即使还没有保存过任何选项，这个按钮也会出现，编辑器会先填入示例内容。
+
+需要清空已保存的选项时，在同一个编辑器里点 **Clear**。
+
+### 用命令行配置
+
 通过 `magpie plugin options <安装时的 spec> '<json>'` 设置。本地目录安装时 spec 是目录
 路径；从 npm 安装时通常是 `npm:magpie-plugin-retry`。`baseURL` 可以直接在登录时填写，
 也可以写在这里作为默认值。`models` 可选；不配置时会自动展示上游 `/v1/models` 返回的
@@ -87,7 +97,7 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
 也可以把 `baseURL` 固定写在插件选项里，登录时对应问题留空即可。
 
 `models` 的 key 是客户端请求模型，value 可以是目标模型字符串，也可以是带
-`target` / `name` 的对象：
+`responseModel`（实际响应模型，兼容旧名 `target`）和 `name` 的对象：
 
 ```json
 {
@@ -95,12 +105,16 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
   "models": {
     "vendor/asked-model": "vendor/served-model",
     "other/asked-model": {
-      "target": "other/served-model",
+      "responseModel": "other/served-model",
       "name": "Other Served"
     }
   }
 }
 ```
+
+`responseModel` 是这个请求模型必须匹配到的实际响应模型：插件会检查上游流式
+`message_start.message.model`，只有等于 `responseModel` 才放行，否则重试。`target` 仍然
+兼容。
 
 也支持单组写法：
 
@@ -118,9 +132,9 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
 |---|---|---|
 | `baseURL` | 登录时填写 | 上游 API 地址，必须以 `/v1` 结尾；在这里配置后登录时可留空 |
 | `apiKey` | 空 | 可选固定 Key；正常使用优先 `magpie plugin login`，登录 Key 优先 |
-| `models` | 空（自动拉取上游模型列表） | 请求模型 → 目标模型映射，支持对象或数组；未配置映射的模型原样转发 |
+| `models` | 空（自动拉取上游模型列表） | 请求模型 → 实际响应模型映射；支持对象或数组；未配置映射的模型原样转发 |
 | `requestModel` | 空 | 只配置一组映射时的请求模型 |
-| `targetModel` | 空 | 只配置一组映射时的目标模型 |
+| `targetModel` | 空 | 只配置一组映射时的实际响应模型 |
 | `providerId` | `retry` | Magpie provider id；改它等于换一个 provider |
 | `providerName` | `Model Retry` | Magpie UI 中显示的 provider 名 |
 | `maxAttempts` | `12` | 每次请求最多尝试次数，最大 50 |

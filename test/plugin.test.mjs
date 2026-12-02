@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFile } from "node:fs/promises";
 import http from "node:http";
 import test from "node:test";
 
@@ -246,6 +247,45 @@ test("custom request and target models are configurable", async () => {
   } finally {
     await upstream.close();
   }
+});
+
+test("responseModel configures the actual response model to pin", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    sendSse(res, "vendor/actual-response-model", "pinned");
+  });
+  try {
+    const auth = await makePlugin(upstream.url, {
+      models: {
+        "vendor/asked-model": {
+          responseModel: "vendor/actual-response-model",
+        },
+      },
+    });
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "vendor/asked-model",
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    const message = await response.json();
+    assert.equal(message.model, "vendor/actual-response-model");
+    assert.deepEqual(message.content, [{ type: "text", text: "pinned" }]);
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("package suggests options so Magpie's Plugins page shows the editor", async () => {
+  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  assert.ok(pkg.magpie.options);
+  assert.equal(typeof pkg.magpie.options.models, "object");
 });
 
 test("config exposes configured request models under the custom provider id", async () => {
