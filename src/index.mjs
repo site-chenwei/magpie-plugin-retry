@@ -14,6 +14,21 @@ const RETRY_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function parseBaseURL(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text) return { error: "Base URL required" };
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return { error: "Base URL must be an absolute http(s) URL" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { error: "Base URL must be an absolute http(s) URL" };
+  }
+  return { value: text };
+}
+
 function parseBody(body) {
   if (body == null) return null;
   if (typeof body === "string") {
@@ -395,6 +410,18 @@ export async function RetryPlugin(_input, options = {}) {
           label: `${providerName} API Key`,
           prompts: [
             {
+              type: "text",
+              key: "baseURL",
+              message: `${providerName} Base URL`,
+              placeholder: "https://your-relay.example.com/v1",
+              validate: (value) => {
+                if (!value || !String(value).trim()) {
+                  return baseURL ? undefined : "Base URL required";
+                }
+                return parseBaseURL(value).error;
+              },
+            },
+            {
               type: "password",
               key: "key",
               message: `${providerName} API Key`,
@@ -403,25 +430,36 @@ export async function RetryPlugin(_input, options = {}) {
             },
           ],
           async authorize(input) {
-            const value =
-              typeof input === "string"
-                ? input
-                : input?.key ?? input?.token ?? input?.apiKey ?? "";
+            const typed = typeof input === "string" ? input : input ?? {};
+            const value = typeof typed === "string" ? typed : typed.key ?? typed.token ?? typed.apiKey ?? "";
             const key = value.trim();
             if (!key) return { type: "failed", error: "API Key required" };
-            return { type: "success", key, metadata: {} };
+            const typedBaseURL =
+              typeof typed === "object" && typeof typed.baseURL === "string" ? typed.baseURL.trim() : "";
+            const parsed = typedBaseURL ? parseBaseURL(typedBaseURL) : {};
+            if (parsed.error) return { type: "failed", error: parsed.error };
+            const effectiveBaseURL = parsed.value || baseURL;
+            if (!effectiveBaseURL) return { type: "failed", error: "Base URL required" };
+            return {
+              type: "success",
+              key,
+              ...(parsed.value ? { metadata: { baseURL: parsed.value } } : {}),
+            };
           },
         },
       ],
       async loader(getAuth) {
         const auth = await getAuth();
         const key = auth?.key ?? auth?.methods?.[0]?.key ?? pluginKey;
-        if (!key || !baseURL) return {};
+        const authBaseURL =
+          typeof auth?.metadata?.baseURL === "string" ? auth.metadata.baseURL.trim() : "";
+        const effectiveBaseURL = authBaseURL || baseURL;
+        if (!key || !effectiveBaseURL) return {};
         return {
-          baseURL,
+          baseURL: effectiveBaseURL,
           apiKey: key,
           headers: { "x-api-key": key, "anthropic-version": "2023-06-01" },
-          fetch: createFetch(baseURL, key, models, maxAttempts),
+          fetch: createFetch(effectiveBaseURL, key, models, maxAttempts),
         };
       },
     },

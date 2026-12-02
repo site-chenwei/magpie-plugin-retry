@@ -51,13 +51,15 @@ magpie plugin login retry api
 magpie provider test retry
 ```
 
-登录时粘贴上游 API Key。Key 只保存在 Magpie 的账号存储里，不写进本包。
+登录时会依次询问上游 Base URL 和 API Key，不需要先改插件选项。若已在插件选项里配置
+`baseURL`，登录时留空即可复用该地址。Key 只保存在 Magpie 的账号存储里，不写进本包。
 
 ## 配置
 
 通过 `magpie plugin options <安装时的 spec> '<json>'` 设置。本地目录安装时 spec 是目录
-路径；从 npm 安装时通常是 `npm:magpie-plugin-retry`。`baseURL` 和 `models` 都是必填项，
-插件不提供默认地址或默认模型映射；未配置时 provider 不会暴露任何模型。
+路径；从 npm 安装时通常是 `npm:magpie-plugin-retry`。`models` 是必填项；`baseURL` 可以
+直接在登录时填写，也可以写在这里作为默认值。插件不提供默认地址或默认模型映射；未配置
+`models` 时 provider 不会暴露任何模型。
 
 ```sh
 # 本地目录安装
@@ -67,11 +69,10 @@ magpie plugin options /Users/bill/WorkSpace/magpie-plugin-retry '<json>'
 magpie plugin options npm:magpie-plugin-retry '<json>'
 ```
 
-最小配置示例：
+最小配置示例（Base URL 在登录时填写）：
 
 ```json
 {
-  "baseURL": "https://your-relay.example.com/v1",
   "models": {
     "vendor/asked-model": {
       "target": "vendor/served-model",
@@ -81,6 +82,8 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
   "maxAttempts": 12
 }
 ```
+
+也可以把 `baseURL` 固定写在插件选项里，登录时对应问题留空即可。
 
 `models` 的 key 是客户端请求模型，value 可以是目标模型字符串，也可以是带
 `target` / `name` 的对象：
@@ -112,7 +115,7 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
 
 | 选项 | 默认值 | 说明 |
 |---|---|---|
-| `baseURL` | 必填 | 上游 API 地址，必须以 `/v1` 结尾 |
+| `baseURL` | 登录时填写 | 上游 API 地址，必须以 `/v1` 结尾；在这里配置后登录时可留空 |
 | `apiKey` | 空 | 可选固定 Key；正常使用优先 `magpie plugin login`，登录 Key 优先 |
 | `models` | 必填 | 请求模型 → 目标模型映射，支持对象或数组 |
 | `requestModel` | 空 | 只配置一组映射时的请求模型 |
@@ -122,7 +125,8 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
 | `maxAttempts` | `12` | 每次请求最多尝试次数，最大 50 |
 | `maxConcurrency` | `4` | 每个账号并发请求数，最大 32 |
 
-插件没有内置默认映射；每次安装后都需要显式设置 `baseURL` 和至少一个 `models` 映射。
+插件没有内置默认映射；每次安装后都需要显式设置至少一个 `models` 映射，并在登录时填写
+`baseURL`（或通过插件选项设置）。
 
 ## 使用
 

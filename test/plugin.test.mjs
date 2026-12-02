@@ -276,3 +276,69 @@ test("no default base URL or model mapping is baked in", async () => {
   assert.deepEqual(cfg.provider.retry.models, {});
   assert.equal(cfg.provider.retry.api, undefined);
 });
+
+test("login asks for a Base URL before the API Key and keeps it in metadata", async () => {
+  const plugin = await RetryPlugin({}, {});
+  const method = plugin.auth.methods[0];
+
+  assert.deepEqual(
+    method.prompts.map((prompt) => ({ key: prompt.key, type: prompt.type })),
+    [
+      { key: "baseURL", type: "text" },
+      { key: "key", type: "password" },
+    ],
+  );
+  assert.equal(method.prompts[0].validate(""), "Base URL required");
+  assert.match(method.prompts[0].validate("relay.example.com/v1"), /absolute http\(s\) URL/);
+  assert.equal(method.prompts[0].validate("https://relay.example.com/v1"), undefined);
+
+  const result = await method.authorize({
+    baseURL: "https://relay.example.com/v1",
+    key: "sk-test",
+  });
+  assert.equal(result.type, "success");
+  assert.equal(result.key, "sk-test");
+  assert.deepEqual(result.metadata, { baseURL: "https://relay.example.com/v1" });
+});
+
+test("loader uses the Base URL entered at login when no option is configured", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    sendSse(res, TARGET, "from-login");
+  });
+  try {
+    const plugin = await RetryPlugin(
+      {},
+      {
+        models: {
+          [MODEL]: { target: TARGET, name: "DeepSeek V4 Flash (V4.1-1017)" },
+        },
+      },
+    );
+    const auth = await plugin.auth.loader(async () => ({
+      type: "api",
+      key: "login-key",
+      metadata: { baseURL: upstream.url },
+    }));
+    assert.equal(auth.baseURL, upstream.url);
+
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: MODEL,
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    assert.equal(response.status, 200);
+    const message = await response.json();
+    assert.equal(message.model, TARGET);
+    assert.equal(upstream.requests[0].headers["x-api-key"], "login-key");
+  } finally {
+    await upstream.close();
+  }
+});
