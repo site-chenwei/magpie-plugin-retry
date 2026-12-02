@@ -277,6 +277,101 @@ test("no default base URL or model mapping is baked in", async () => {
   assert.equal(cfg.provider.retry.api, undefined);
 });
 
+test("provider.models lists the upstream models when no mapping is configured", async () => {
+  const upstream = await startUpstream((req, res) => {
+    if (req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [{ id: "vendor/model-a" }, { id: "vendor/model-b" }],
+        }),
+      );
+      return;
+    }
+    res.writeHead(500);
+    res.end("unexpected request");
+  });
+  try {
+    const plugin = await RetryPlugin({}, { baseURL: upstream.url });
+    const models = await plugin.provider.models(
+      { models: {} },
+      { auth: { key: "test-key" } },
+    );
+
+    assert.deepEqual(Object.keys(models).sort(), ["vendor/model-a", "vendor/model-b"]);
+    assert.equal(models["vendor/model-a"].name, "vendor/model-a");
+    assert.equal(models["vendor/model-a"].api.url, upstream.url);
+    assert.equal(upstream.requests[0].headers.authorization, "Bearer test-key");
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("provider.models keeps configured mappings and adds the upstream models", async () => {
+  const upstream = await startUpstream((req, res) => {
+    if (req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "vendor/served" }, { id: "vendor/other" }] }));
+      return;
+    }
+    res.writeHead(500);
+    res.end("unexpected request");
+  });
+  try {
+    const plugin = await RetryPlugin(
+      {},
+      {
+        baseURL: upstream.url,
+        models: {
+          "vendor/asked": { target: "vendor/served", name: "Asked Model" },
+        },
+      },
+    );
+    const models = await plugin.provider.models(
+      {
+        models: {
+          "vendor/asked": {
+            id: "vendor/asked",
+            name: "Asked Model",
+            api: { id: "vendor/asked", url: upstream.url, npm: "@ai-sdk/anthropic" },
+            limit: { context: 1000000, output: 128000 },
+            capabilities: {
+              temperature: true,
+              reasoning: true,
+              toolcall: true,
+              input: { text: true },
+              output: { text: true },
+            },
+          },
+        },
+      },
+      { auth: { key: "test-key" } },
+    );
+
+    assert.equal(models["vendor/asked"].name, "Asked Model");
+    assert.ok(models["vendor/served"]);
+    assert.ok(models["vendor/other"]);
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("provider.models reports an upstream model-list failure", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    res.writeHead(502, { "content-type": "text/plain" });
+    res.end("bad gateway");
+  });
+  try {
+    const plugin = await RetryPlugin({}, { baseURL: upstream.url });
+    await assert.rejects(
+      plugin.provider.models({ models: {} }, { auth: { key: "test-key" } }),
+      /Upstream model list HTTP 502: bad gateway/,
+    );
+  } finally {
+    await upstream.close();
+  }
+});
+
 test("login asks for a Base URL before the API Key and keeps it in metadata", async () => {
   const plugin = await RetryPlugin({}, {});
   const method = plugin.auth.methods[0];

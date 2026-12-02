@@ -94,6 +94,81 @@ function normalizeModels(options) {
   return Object.fromEntries(entries);
 }
 
+function upstreamModelID(value) {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (isObject(value) && typeof value.id === "string" && value.id.trim()) return value.id.trim();
+  return "";
+}
+
+async function fetchUpstreamModels(baseURL, apiKey, signal) {
+  const endpoint = `${baseURL.replace(/\/+$/, "")}/models`;
+  const request = (headers) => fetch(endpoint, { headers, signal });
+  let response = await request({ authorization: `Bearer ${apiKey}` });
+  if (response.status === 401 || response.status === 403) {
+    await response.text().catch(() => {});
+    response = await request({ "x-api-key": apiKey });
+  }
+  if (!response.ok) {
+    const detail = (await response.text()).trim().slice(0, 200);
+    throw new Error(`Upstream model list HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+  }
+
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    throw new Error("Upstream model list was not JSON");
+  }
+  const rows = Array.isArray(body)
+    ? body
+    : Array.isArray(body?.data)
+      ? body.data
+      : Array.isArray(body?.models)
+        ? body.models
+        : [];
+  const ids = new Set();
+  for (const row of rows) {
+    const id = upstreamModelID(row);
+    if (id) ids.add(id);
+  }
+  return [...ids];
+}
+
+function looksNonText(modelID) {
+  return /(?:^|[-_/])(?:bge|embed|embedding|rerank|sensevoice|whisper|tts|audio)(?:$|[-_/.])/i.test(
+    modelID,
+  );
+}
+
+function listedModelEntry(modelID, baseURL, template) {
+  const base = template ?? {};
+  const nonText = looksNonText(modelID);
+  return {
+    ...base,
+    id: modelID,
+    name: modelID,
+    api: {
+      ...(base.api ?? {}),
+      id: modelID,
+      url: baseURL,
+      npm: "@ai-sdk/anthropic",
+    },
+    cost: base.cost ?? { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    limit: base.limit ?? { context: 1000000, output: 128000 },
+    capabilities: {
+      temperature: true,
+      reasoning: true,
+      attachment: false,
+      toolcall: true,
+      input: { text: true },
+      output: { text: !nonText },
+      ...(base.capabilities ?? {}),
+      ...(nonText ? { output: { text: false } } : {}),
+    },
+    variants: base.variants ?? {},
+  };
+}
+
 function messageModelFromEvent(text) {
   // Events may be separated by \n\n or \r\n\r\n. Ignore the final partial
   // segment: it may be a half-written SSE event.
@@ -391,6 +466,27 @@ export async function RetryPlugin(_input, options = {}) {
   }
 
   return {
+    provider: {
+      id: providerId,
+      async models(info, { auth, signal } = {}) {
+        const configured = isObject(info?.models) ? info.models : {};
+        const listed = { ...configured };
+        const authBaseURL =
+          typeof auth?.metadata?.baseURL === "string" ? auth.metadata.baseURL.trim() : "";
+        const effectiveBaseURL =
+          authBaseURL ||
+          baseURL ||
+          (typeof info?.api === "string" ? info.api.trim() : "");
+        const key = typeof auth?.key === "string" && auth.key ? auth.key : pluginKey;
+        if (!effectiveBaseURL || !key) return listed;
+
+        const template = Object.values(configured)[0] ?? null;
+        for (const modelID of await fetchUpstreamModels(effectiveBaseURL, key, signal)) {
+          if (!listed[modelID]) listed[modelID] = listedModelEntry(modelID, effectiveBaseURL, template);
+        }
+        return listed;
+      },
+    },
     async config(cfg) {
       cfg.provider ??= {};
       const provider = {

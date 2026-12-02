@@ -8,7 +8,8 @@
 
 ## 工作方式
 
-1. 插件暴露你在 `models` 里配置的请求模型。
+1. 插件登录后从上游 `GET /v1/models` 拉取模型并暴露；`models` 里的配置会合并进去并
+   优先保留。
 2. 每次请求转发到 `baseURL` 下的 Anthropic Messages 路径 `/messages`，并强制
    `stream: true`。
 3. 解析 `event: message_start` 里的 `data.message.model`。
@@ -57,9 +58,9 @@ magpie provider test retry
 ## 配置
 
 通过 `magpie plugin options <安装时的 spec> '<json>'` 设置。本地目录安装时 spec 是目录
-路径；从 npm 安装时通常是 `npm:magpie-plugin-retry`。`models` 是必填项；`baseURL` 可以
-直接在登录时填写，也可以写在这里作为默认值。插件不提供默认地址或默认模型映射；未配置
-`models` 时 provider 不会暴露任何模型。
+路径；从 npm 安装时通常是 `npm:magpie-plugin-retry`。`baseURL` 可以直接在登录时填写，
+也可以写在这里作为默认值。`models` 可选；不配置时会自动展示上游 `/v1/models` 返回的
+全部模型，但未配置映射的模型会原样转发，不做重试校验。
 
 ```sh
 # 本地目录安装
@@ -69,7 +70,7 @@ magpie plugin options /Users/bill/WorkSpace/magpie-plugin-retry '<json>'
 magpie plugin options npm:magpie-plugin-retry '<json>'
 ```
 
-最小配置示例（Base URL 在登录时填写）：
+带重试映射的最小配置示例（Base URL 在登录时填写）：
 
 ```json
 {
@@ -117,7 +118,7 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
 |---|---|---|
 | `baseURL` | 登录时填写 | 上游 API 地址，必须以 `/v1` 结尾；在这里配置后登录时可留空 |
 | `apiKey` | 空 | 可选固定 Key；正常使用优先 `magpie plugin login`，登录 Key 优先 |
-| `models` | 必填 | 请求模型 → 目标模型映射，支持对象或数组 |
+| `models` | 空（自动拉取上游模型列表） | 请求模型 → 目标模型映射，支持对象或数组；未配置映射的模型原样转发 |
 | `requestModel` | 空 | 只配置一组映射时的请求模型 |
 | `targetModel` | 空 | 只配置一组映射时的目标模型 |
 | `providerId` | `retry` | Magpie provider id；改它等于换一个 provider |
@@ -125,8 +126,8 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
 | `maxAttempts` | `12` | 每次请求最多尝试次数，最大 50 |
 | `maxConcurrency` | `4` | 每个账号并发请求数，最大 32 |
 
-插件没有内置默认映射；每次安装后都需要显式设置至少一个 `models` 映射，并在登录时填写
-`baseURL`（或通过插件选项设置）。
+插件没有内置默认映射；要启用重试，需要至少一个 `models` 映射。不配置 `models` 时只会
+列出上游模型，所有请求都原样转发。
 
 ## 使用
 
@@ -173,6 +174,8 @@ npm publish --access public
 
 - 插件依赖上游 Anthropic 流式响应暴露真实 `model`。若上游不返回这个字段，插件无法
   判断后端，会在重试耗尽后失败。
+- 自动模型列表依赖上游 `GET /v1/models`；若上游不提供该接口或返回非标准格式，只显示
+  `models` 里配置的模型。
 - 重试会重复发送上下文，可能重复计费输入 token；命中率低时也会增加首 token 延迟。
 - 插件只处理 Anthropic Messages 路径（`/v1/messages`），不处理 Chat Completions
   或 Responses 路径。
