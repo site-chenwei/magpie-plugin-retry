@@ -1,0 +1,179 @@
+# magpie-plugin-retry
+
+一个通用的 [Magpie](https://usemagpie.ai) provider 插件：客户端请求一个模型，
+插件确保真正回答的是配置好的另一个模型；不匹配就自动重试。
+
+适用于 new-api / one-api 这类中转：请求模型名是聚合别名，而流式响应里的
+`message_start.message.model` 才会暴露真实后端模型。
+
+## 工作方式
+
+1. 插件暴露你在 `models` 里配置的请求模型。
+2. 每次请求转发到 `baseURL` 下的 Anthropic Messages 路径 `/messages`，并强制
+   `stream: true`。
+3. 解析 `event: message_start` 里的 `data.message.model`。
+4. 如果响应模型等于该请求模型配置的 `target`，原样放行流式响应。
+5. 如果不是目标模型：
+   - 取消当前上游请求；
+   - 按 `maxAttempts` 重试；
+   - 仍不命中就返回错误，避免把错误模型冒充成目标模型。
+6. 客户端请求非流式时，插件读取完整 SSE，聚合成 Anthropic Messages JSON。
+
+## 要求
+
+- Magpie `0.1.5363` 或更高版本
+- 上游兼容 Anthropic Messages API（`/v1/messages`）
+- 上游流式响应会在 `message_start.message.model` 中暴露真实模型
+- 发布/开发时需要 Node.js 20+；日常使用不需要单独安装 Node
+
+## 安装
+
+### 从 npm 安装（发布后）
+
+```sh
+magpie plugin add npm:magpie-plugin-retry
+```
+
+### 从本地目录安装
+
+```sh
+magpie plugin add /Users/bill/WorkSpace/magpie-plugin-retry
+```
+
+`npm pack` 只用于检查发布内容；Magpie 的 `plugin add` 不能直接导入 `.tgz` 文件。
+
+### 安装后
+
+先按下一节完成配置，再登录并测试：
+
+```sh
+magpie plugin login retry api
+magpie provider test retry
+```
+
+登录时粘贴上游 API Key。Key 只保存在 Magpie 的账号存储里，不写进本包。
+
+## 配置
+
+通过 `magpie plugin options <安装时的 spec> '<json>'` 设置。本地目录安装时 spec 是目录
+路径；从 npm 安装时通常是 `npm:magpie-plugin-retry`。`baseURL` 和 `models` 都是必填项，
+插件不提供默认地址或默认模型映射；未配置时 provider 不会暴露任何模型。
+
+```sh
+# 本地目录安装
+magpie plugin options /Users/bill/WorkSpace/magpie-plugin-retry '<json>'
+
+# npm 安装
+magpie plugin options npm:magpie-plugin-retry '<json>'
+```
+
+最小配置示例：
+
+```json
+{
+  "baseURL": "https://your-relay.example.com/v1",
+  "models": {
+    "vendor/asked-model": {
+      "target": "vendor/served-model",
+      "name": "Vendor Served"
+    }
+  },
+  "maxAttempts": 12
+}
+```
+
+`models` 的 key 是客户端请求模型，value 可以是目标模型字符串，也可以是带
+`target` / `name` 的对象：
+
+```json
+{
+  "baseURL": "https://your-relay.example.com/v1",
+  "models": {
+    "vendor/asked-model": "vendor/served-model",
+    "other/asked-model": {
+      "target": "other/served-model",
+      "name": "Other Served"
+    }
+  }
+}
+```
+
+也支持单组写法：
+
+```json
+{
+  "baseURL": "https://your-relay.example.com/v1",
+  "requestModel": "vendor/asked-model",
+  "targetModel": "vendor/served-model"
+}
+```
+
+### 配置项
+
+| 选项 | 默认值 | 说明 |
+|---|---|---|
+| `baseURL` | 必填 | 上游 API 地址，必须以 `/v1` 结尾 |
+| `apiKey` | 空 | 可选固定 Key；正常使用优先 `magpie plugin login`，登录 Key 优先 |
+| `models` | 必填 | 请求模型 → 目标模型映射，支持对象或数组 |
+| `requestModel` | 空 | 只配置一组映射时的请求模型 |
+| `targetModel` | 空 | 只配置一组映射时的目标模型 |
+| `providerId` | `retry` | Magpie provider id；改它等于换一个 provider |
+| `providerName` | `Model Retry` | Magpie UI 中显示的 provider 名 |
+| `maxAttempts` | `12` | 每次请求最多尝试次数，最大 50 |
+| `maxConcurrency` | `4` | 每个账号并发请求数，最大 32 |
+
+插件没有内置默认映射；每次安装后都需要显式设置 `baseURL` 和至少一个 `models` 映射。
+
+## 使用
+
+配置完成后，完整模型 ID 是：
+
+```text
+retry/<请求模型>
+```
+
+例如配置了上面的示例后：
+
+```text
+retry/deepseek/DeepSeek-V4-Flash
+```
+
+DeepSeek Harness（DSH）切换命令：
+
+```sh
+magpie dsh retry/deepseek/DeepSeek-V4-Flash
+```
+
+其他 Agent 可用 `magpie models` 查看，或按 Magpie 的常规方式选择该 provider/model。
+
+## 验证
+
+包内测试使用本地 mock 上游，不访问真实 relay：
+
+```sh
+npm test
+npm run check
+npm pack --dry-run
+```
+
+## 发布到 npm
+
+```sh
+cd /Users/bill/WorkSpace/magpie-plugin-retry
+npm publish --access public
+```
+
+发布后可用 `magpie plugin add npm:magpie-plugin-retry` 安装。
+
+## 限制与注意事项
+
+- 插件依赖上游 Anthropic 流式响应暴露真实 `model`。若上游不返回这个字段，插件无法
+  判断后端，会在重试耗尽后失败。
+- 重试会重复发送上下文，可能重复计费输入 token；命中率低时也会增加首 token 延迟。
+- 插件只处理 Anthropic Messages 路径（`/v1/messages`），不处理 Chat Completions
+  或 Responses 路径。
+- 插件不能改变 new-api 的令牌分组；若上游侧没有目标模型渠道，插件也不能变出渠道。
+
+## 许可证
+
+MIT

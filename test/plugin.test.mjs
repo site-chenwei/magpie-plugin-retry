@@ -1,0 +1,278 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import http from "node:http";
+import test from "node:test";
+
+import { RetryPlugin } from "../src/index.mjs";
+
+const MODEL = "deepseek/DeepSeek-V4-Flash";
+const TARGET = "deepseek/deepseek-v4.1-flash-1017";
+
+function sendSse(res, model, text = "ok") {
+  res.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache",
+  });
+  const events = [
+    {
+      type: "message_start",
+      message: {
+        id: "msg_test",
+        type: "message",
+        role: "assistant",
+        model,
+        content: [],
+        usage: { input_tokens: 1, output_tokens: 0 },
+      },
+    },
+    {
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "text", text: "" },
+    },
+    {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text },
+    },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 2 },
+    },
+    { type: "message_stop" },
+  ];
+  for (const event of events) {
+    res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  }
+  res.end();
+}
+
+async function startUpstream(handler) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({ headers: req.headers, body });
+      Promise.resolve(handler(req, res, body, requests.length)).catch((error) => {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end(String(error));
+      });
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    requests,
+    async close() {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+async function makePlugin(baseURL, options = {}) {
+  const plugin = await RetryPlugin(
+    {},
+    {
+      baseURL,
+      models: {
+        [MODEL]: { target: TARGET, name: "DeepSeek V4 Flash (V4.1-1017)" },
+      },
+      ...options,
+    },
+  );
+  return plugin.auth.loader(async () => ({ key: "test-key" }));
+}
+
+test("streaming request retries until the target model answers", async () => {
+  const upstream = await startUpstream((_req, res, _body, attempt) => {
+    sendSse(res, attempt < 3 ? "deepseek-v4-flash" : TARGET);
+  });
+  try {
+    const auth = await makePlugin(upstream.url);
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: MODEL,
+          stream: true,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, new RegExp(TARGET.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal(upstream.requests.length, 3);
+    assert.equal(upstream.requests[0].body.stream, true);
+    assert.equal(upstream.requests[0].headers["x-api-key"], "test-key");
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("non-streaming client gets aggregated Anthropic Messages JSON", async () => {
+  const upstream = await startUpstream((_req, res, _body, attempt) => {
+    sendSse(res, attempt < 3 ? "deepseek/DeepSeek-V4-Flash" : TARGET, "hello");
+  });
+  try {
+    const auth = await makePlugin(upstream.url);
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: MODEL,
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /application\/json/);
+    const message = await response.json();
+    assert.equal(message.type, "message");
+    assert.equal(message.model, TARGET);
+    assert.deepEqual(message.content, [{ type: "text", text: "hello" }]);
+    assert.equal(message.usage.output_tokens, 2);
+    assert.equal(upstream.requests.length, 3);
+    assert.equal(upstream.requests[0].body.stream, true);
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("reports exhaustion instead of passing a non-target model through", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    sendSse(res, "deepseek-v4-flash");
+  });
+  try {
+    const auth = await makePlugin(upstream.url, { maxAttempts: 2 });
+    await assert.rejects(
+      auth.fetch(
+        new Request(`${upstream.url}/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: MODEL,
+            stream: true,
+            max_tokens: 16,
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        }),
+      ),
+      /after 2 attempts/,
+    );
+    assert.equal(upstream.requests.length, 2);
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("other model IDs pass through without rewriting the request", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ type: "message", model: "other" }));
+  });
+  try {
+    const auth = await makePlugin(upstream.url);
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "other",
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(upstream.requests.length, 1);
+    assert.equal(upstream.requests[0].body.stream, false);
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("custom request and target models are configurable", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    sendSse(res, "vendor/served-model", "custom");
+  });
+  try {
+    const auth = await makePlugin(upstream.url, {
+      models: {
+        "vendor/asked-model": {
+          target: "vendor/served-model",
+          name: "Vendor Served",
+        },
+      },
+    });
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "vendor/asked-model",
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    const message = await response.json();
+    assert.equal(message.model, "vendor/served-model");
+    assert.deepEqual(message.content, [{ type: "text", text: "custom" }]);
+    assert.equal(upstream.requests.length, 1);
+    assert.equal(upstream.requests[0].body.model, "vendor/asked-model");
+    assert.equal(upstream.requests[0].body.stream, true);
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("config exposes configured request models under the custom provider id", async () => {
+  const plugin = await RetryPlugin(
+    {},
+    {
+      providerId: "my-retry",
+      providerName: "My Retry",
+      models: {
+        "one/asked": "one/served",
+        "two/asked": { target: "two/served", name: "Two Served" },
+      },
+    },
+  );
+  const cfg = {};
+  await plugin.config(cfg);
+
+  assert.equal(cfg.provider["my-retry"].name, "My Retry");
+  assert.deepEqual(Object.keys(cfg.provider["my-retry"].models), ["one/asked", "two/asked"]);
+  assert.equal(cfg.provider["my-retry"].models["two/asked"].name, "Two Served");
+});
+
+test("no default base URL or model mapping is baked in", async () => {
+  const plugin = await RetryPlugin({}, {});
+  const cfg = {};
+  await plugin.config(cfg);
+
+  assert.deepEqual(cfg.provider.retry.models, {});
+  assert.equal(cfg.provider.retry.api, undefined);
+});

@@ -1,0 +1,47 @@
+{
+  "name": "magpie-plugin-retry",
+  "version": "2.0.0",
+  "description": "Generic Magpie provider plugin that pins any requested model to a configured real target model by checking the upstream's streaming response.",
+  "private": false,
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/index.mjs && node --test"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "provider",
+    "retry",
+    "model-mapping",
+    "new-api"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/site-chenwei/magpie-plugin-retry.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "magpie": {
+    "name": "Model Retry",
+    "summary": {
+      "zh": "通用 Magpie provider 插件：配置请求模型与需要固定的真实响应模型，自动检查并重试。",
+      "en": "A generic Magpie provider plugin that pins a requested model to a configured real target model, checking and retrying automatically."
+    },
+    "maxConcurrency": 4
+  }
+}
