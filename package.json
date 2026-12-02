@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-retry",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "Generic Magpie provider plugin that pins any requested model to a configured real target model by checking the upstream's streaming response.",
   "private": false,
   "type": "module",
@@ -50,7 +50,8 @@
           "name": "Vendor Actual Model"
         }
       },
-      "maxAttempts": 12
+      "maxAttempts": 12,
+      "usageMode": "auto"
     }
   }
 }

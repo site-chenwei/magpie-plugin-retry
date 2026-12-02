@@ -13,12 +13,17 @@
 2. 每次请求转发到 `baseURL` 下的 Anthropic Messages 路径 `/messages`，并强制
    `stream: true`。
 3. 解析 `event: message_start` 里的 `data.message.model`。
-4. 如果响应模型等于该请求模型配置的 `target`，原样放行流式响应。
-5. 如果不是目标模型：
+4. 如果响应模型等于该请求模型配置的 `target`，放行响应；流式响应保持事件顺序和
+   内容，仅按第 5 步归一化 `usage`。
+5. 放行前把 `usage` 归一化为 Anthropic 语义：上游若把缓存 token 已经算进
+   `input_tokens`，先扣除 `cache_read_input_tokens` 与
+   `cache_creation_input_tokens`，再交给 Magpie，避免缓存命中率与费用被重复统计。
+   流式和非流式响应都会处理。
+6. 如果不是目标模型：
    - 取消当前上游请求；
    - 按 `maxAttempts` 重试；
    - 仍不命中就返回错误，避免把错误模型冒充成目标模型。
-6. 客户端请求非流式时，插件读取完整 SSE，聚合成 Anthropic Messages JSON。
+7. 客户端请求非流式时，插件读取完整 SSE，聚合成 Anthropic Messages JSON。
 
 ## 要求
 
@@ -139,6 +144,7 @@ magpie plugin options npm:magpie-plugin-retry '<json>'
 | `providerName` | `Model Retry` | Magpie UI 中显示的 provider 名 |
 | `maxAttempts` | `12` | 每次请求最多尝试次数，最大 50 |
 | `maxConcurrency` | `4` | 每个账号并发请求数，最大 32 |
+| `usageMode` | `auto` | `auto` 在 `input_tokens >= cache_read + cache_creation` 时扣减缓存；`whole` 始终扣减；`native` 不改写 |
 
 插件没有内置默认映射；要启用重试，需要至少一个 `models` 映射。不配置 `models` 时只会
 列出上游模型，所有请求都原样转发。
@@ -191,6 +197,10 @@ npm publish --access public
 - 自动模型列表依赖上游 `GET /v1/models`；若上游不提供该接口或返回非标准格式，只显示
   `models` 里配置的模型。
 - 重试会重复发送上下文，可能重复计费输入 token；命中率低时也会增加首 token 延迟。
+- 上游 usage 的两种语义无法从单个响应完全区分。默认 `auto` 会把
+  `input_tokens >= cache_read_input_tokens + cache_creation_input_tokens` 视为
+  “input 已包含缓存”并扣减；如果原生 Anthropic 上游出现未缓存输入大于缓存总量的场景，
+  请把 `usageMode` 设为 `native`。
 - 插件只处理 Anthropic Messages 路径（`/v1/messages`），不处理 Chat Completions
   或 Responses 路径。
 - 插件不能改变 new-api 的令牌分组；若上游侧没有目标模型渠道，插件也不能变出渠道。

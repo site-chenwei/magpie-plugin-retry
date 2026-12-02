@@ -11,6 +11,7 @@ const DEFAULT_PROVIDER_ID = "retry";
 const DEFAULT_PROVIDER_NAME = "Model Retry";
 const DEFAULT_MAX_ATTEMPTS = 12;
 const RETRY_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
+const USAGE_MODES = new Set(["auto", "whole", "native"]);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -50,6 +51,38 @@ function parseBody(body) {
 
 function isObject(value) {
   return value != null && typeof value === "object" && !Array.isArray(value);
+}
+
+function usageNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function normalizeUsage(usage, mode) {
+  if (!isObject(usage) || mode === "native") return usage;
+  const cached =
+    usageNumber(usage.cache_read_input_tokens) + usageNumber(usage.cache_creation_input_tokens);
+  if (cached <= 0) return usage;
+  const input = usage.input_tokens;
+  if (typeof input !== "number" || !Number.isFinite(input)) return usage;
+  if (mode === "auto" && input < cached) return usage;
+  return { ...usage, input_tokens: Math.max(input - cached, 0) };
+}
+
+function normalizeUsageEvent(event, mode) {
+  if (!isObject(event)) return event;
+  let normalized = event;
+  const messageUsage = event.message?.usage;
+  if (isObject(messageUsage)) {
+    const usage = normalizeUsage(messageUsage, mode);
+    if (usage !== messageUsage) {
+      normalized = { ...normalized, message: { ...normalized.message, usage } };
+    }
+  }
+  if (isObject(event.usage)) {
+    const usage = normalizeUsage(event.usage, mode);
+    if (usage !== event.usage) normalized = { ...normalized, usage };
+  }
+  return normalized;
 }
 
 function normalizeMapping(requestModel, value) {
@@ -219,7 +252,49 @@ function responseHeaders(resp, json = false) {
   return headers;
 }
 
-function streamResponse(resp, prefixChunks, reader) {
+function normalizeSseEvent(rawEvent, mode) {
+  let changed = false;
+  const lines = rawEvent.split(/\r?\n/).map((line) => {
+    if (!line.startsWith("data:")) return line;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") return line;
+    try {
+      const event = JSON.parse(data);
+      const normalized = normalizeUsageEvent(event, mode);
+      if (normalized === event) return line;
+      changed = true;
+      return `data: ${JSON.stringify(normalized)}`;
+    } catch {
+      return line;
+    }
+  });
+  return changed ? lines.join("\n") : rawEvent;
+}
+
+function usageNormalizer(mode) {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffer = "";
+  return new TransformStream({
+    transform(chunk, controller) {
+      buffer += decoder.decode(chunk, { stream: true });
+      while (true) {
+        const boundary = /\r?\n\r?\n/.exec(buffer);
+        if (!boundary) break;
+        const end = boundary.index + boundary[0].length;
+        const event = buffer.slice(0, end);
+        buffer = buffer.slice(end);
+        controller.enqueue(encoder.encode(normalizeSseEvent(event, mode)));
+      }
+    },
+    flush(controller) {
+      buffer += decoder.decode();
+      if (buffer) controller.enqueue(encoder.encode(normalizeSseEvent(buffer, mode)));
+    },
+  });
+}
+
+function streamResponse(resp, prefixChunks, reader, usageMode) {
   const body = new ReadableStream({
     start(controller) {
       for (const chunk of prefixChunks) controller.enqueue(chunk);
@@ -236,7 +311,7 @@ function streamResponse(resp, prefixChunks, reader) {
       await reader.cancel(reason);
     },
   });
-  return new Response(body, {
+  return new Response(body.pipeThrough(usageNormalizer(usageMode)), {
     status: resp.status,
     statusText: resp.statusText,
     headers: responseHeaders(resp),
@@ -264,7 +339,7 @@ function concatChunks(chunks) {
   return out;
 }
 
-function sseToMessage(text) {
+function sseToMessage(text, usageMode) {
   const events = text.split(/\r?\n\r?\n/);
   let message = null;
   const blocks = [];
@@ -284,6 +359,7 @@ function sseToMessage(text) {
     } catch {
       continue;
     }
+    event = normalizeUsageEvent(event, usageMode);
 
     if (event.type === "message_start") {
       message = { ...event.message };
@@ -332,7 +408,7 @@ function sseToMessage(text) {
   return message;
 }
 
-function createFetch(baseURL, apiKey, models, maxAttempts) {
+function createFetch(baseURL, apiKey, models, maxAttempts, usageMode) {
   return async function fetchMessages(input, init = {}) {
     const isRequest = input instanceof Request;
     const request = isRequest ? input : new Request(input, init);
@@ -414,12 +490,12 @@ function createFetch(baseURL, apiKey, models, maxAttempts) {
       }
 
       if (clientWantsStream) {
-        return streamResponse(response, prefix.chunks, reader);
+        return streamResponse(response, prefix.chunks, reader, usageMode);
       }
 
       const rest = await readRest(reader);
       const text = new TextDecoder().decode(concatChunks([...prefix.chunks, ...rest]));
-      const message = sseToMessage(text);
+      const message = sseToMessage(text, usageMode);
       return new Response(JSON.stringify(message), {
         status: response.status,
         statusText: response.statusText,
@@ -452,6 +528,11 @@ export async function RetryPlugin(_input, options = {}) {
     Number.isInteger(options.maxConcurrency) && options.maxConcurrency > 0
       ? Math.min(options.maxConcurrency, 32)
       : 4;
+  const usageMode =
+    typeof options.usageMode === "string" &&
+    USAGE_MODES.has(options.usageMode.trim().toLowerCase())
+      ? options.usageMode.trim().toLowerCase()
+      : "auto";
 
   const providerModels = {};
   for (const [requestModel, mapping] of Object.entries(models)) {
@@ -555,7 +636,7 @@ export async function RetryPlugin(_input, options = {}) {
           baseURL: effectiveBaseURL,
           apiKey: key,
           headers: { "x-api-key": key, "anthropic-version": "2023-06-01" },
-          fetch: createFetch(effectiveBaseURL, key, models, maxAttempts),
+          fetch: createFetch(effectiveBaseURL, key, models, maxAttempts, usageMode),
         };
       },
     },

@@ -9,7 +9,13 @@ import { RetryPlugin } from "../src/index.mjs";
 const MODEL = "deepseek/DeepSeek-V4-Flash";
 const TARGET = "deepseek/deepseek-v4.1-flash-1017";
 
-function sendSse(res, model, text = "ok") {
+function sendSse(
+  res,
+  model,
+  text = "ok",
+  messageUsage = { input_tokens: 1, output_tokens: 0 },
+  deltaUsage = { output_tokens: 2 },
+) {
   res.writeHead(200, {
     "content-type": "text/event-stream",
     "cache-control": "no-cache",
@@ -23,7 +29,7 @@ function sendSse(res, model, text = "ok") {
         role: "assistant",
         model,
         content: [],
-        usage: { input_tokens: 1, output_tokens: 0 },
+        usage: messageUsage,
       },
     },
     {
@@ -40,7 +46,7 @@ function sendSse(res, model, text = "ok") {
     {
       type: "message_delta",
       delta: { stop_reason: "end_turn", stop_sequence: null },
-      usage: { output_tokens: 2 },
+      usage: deltaUsage,
     },
     { type: "message_stop" },
   ];
@@ -124,6 +130,53 @@ test("streaming request retries until the target model answers", async () => {
   }
 });
 
+test("streaming response normalizes whole-prompt usage before Magpie counts it", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    sendSse(res, TARGET, "cached", {
+      input_tokens: 1000,
+      output_tokens: 0,
+      cache_read_input_tokens: 900,
+      cache_creation_input_tokens: 50,
+    });
+  });
+  try {
+    const auth = await makePlugin(upstream.url);
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: MODEL,
+          stream: true,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    const body = await response.text();
+    const events = body
+      .split(/\r?\n\r?\n/)
+      .map((raw) =>
+        raw
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim())
+          .filter(Boolean)
+          .join("\n"),
+      )
+      .filter(Boolean)
+      .map((data) => JSON.parse(data));
+    const start = events.find((event) => event.type === "message_start");
+
+    assert.equal(start.message.usage.input_tokens, 50);
+    assert.equal(start.message.usage.cache_read_input_tokens, 900);
+    assert.equal(start.message.usage.cache_creation_input_tokens, 50);
+  } finally {
+    await upstream.close();
+  }
+});
+
 test("non-streaming client gets aggregated Anthropic Messages JSON", async () => {
   const upstream = await startUpstream((_req, res, _body, attempt) => {
     sendSse(res, attempt < 3 ? "deepseek/DeepSeek-V4-Flash" : TARGET, "hello");
@@ -152,6 +205,104 @@ test("non-streaming client gets aggregated Anthropic Messages JSON", async () =>
     assert.equal(message.usage.output_tokens, 2);
     assert.equal(upstream.requests.length, 3);
     assert.equal(upstream.requests[0].body.stream, true);
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("non-streaming response normalizes whole-prompt usage before Magpie counts it", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    sendSse(res, TARGET, "cached", {
+      input_tokens: 1000,
+      output_tokens: 0,
+      cache_read_input_tokens: 900,
+      cache_creation_input_tokens: 50,
+    });
+  });
+  try {
+    const auth = await makePlugin(upstream.url);
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: MODEL,
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    const message = await response.json();
+    assert.deepEqual(message.usage, {
+      input_tokens: 50,
+      output_tokens: 2,
+      cache_read_input_tokens: 900,
+      cache_creation_input_tokens: 50,
+    });
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("native Anthropic usage stays unchanged", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    sendSse(res, TARGET, "native", {
+      input_tokens: 12,
+      output_tokens: 0,
+      cache_read_input_tokens: 300,
+      cache_creation_input_tokens: 40,
+    });
+  });
+  try {
+    const auth = await makePlugin(upstream.url);
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: MODEL,
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    const message = await response.json();
+    assert.equal(message.usage.input_tokens, 12);
+  } finally {
+    await upstream.close();
+  }
+});
+
+test("usageMode native leaves whole-prompt usage untouched", async () => {
+  const upstream = await startUpstream((_req, res) => {
+    sendSse(res, TARGET, "native-mode", {
+      input_tokens: 1000,
+      output_tokens: 0,
+      cache_read_input_tokens: 900,
+      cache_creation_input_tokens: 50,
+    });
+  });
+  try {
+    const auth = await makePlugin(upstream.url, { usageMode: "native" });
+    const response = await auth.fetch(
+      new Request(`${upstream.url}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: MODEL,
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+
+    const message = await response.json();
+    assert.equal(message.usage.input_tokens, 1000);
   } finally {
     await upstream.close();
   }
