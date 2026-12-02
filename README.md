@@ -171,6 +171,18 @@ magpie dsh retry/deepseek/DeepSeek-V4-Flash
 
 其他 Agent 可用 `magpie models` 查看，或按 Magpie 的常规方式选择该 provider/model。
 
+## 重试统计
+
+对配置了 `models` 映射的 `/v1/messages` 请求，插件会在成功响应头中返回：
+
+- `x-magpie-retry-count`：返回成功前收到的不匹配目标模型的响应次数，也就是因模型不匹配发生的重试次数
+- `x-magpie-retry-attempts`：本次请求的总尝试次数
+
+第一次就命中目标模型时 `x-magpie-retry-count` 为 `0`、`x-magpie-retry-attempts` 为 `1`。
+HTTP 408/429/5xx 等状态码导致的重试不计入 `x-magpie-retry-count`，这里的统计只针对
+“响应模型不是目标模型”。重试耗尽时，错误信息里也会带上不匹配响应次数；发生重试时
+插件日志会输出一行 `[magpie-plugin-retry]` 统计。
+
 ## 验证
 
 包内测试使用本地 mock 上游，不访问真实 relay：

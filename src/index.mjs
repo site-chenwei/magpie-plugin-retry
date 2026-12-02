@@ -240,7 +240,7 @@ async function readUntilMessageStart(reader) {
   }
 }
 
-function responseHeaders(resp, json = false) {
+function responseHeaders(resp, json = false, extra = {}) {
   const headers = new Headers(resp.headers);
   headers.delete("content-length");
   headers.delete("content-encoding");
@@ -248,6 +248,9 @@ function responseHeaders(resp, json = false) {
     headers.set("content-type", "application/json; charset=utf-8");
   } else if (headers.get("content-type")?.includes("text/event-stream")) {
     headers.set("cache-control", "no-cache");
+  }
+  for (const [name, value] of Object.entries(extra)) {
+    headers.set(name, String(value));
   }
   return headers;
 }
@@ -294,7 +297,7 @@ function usageNormalizer(mode) {
   });
 }
 
-function streamResponse(resp, prefixChunks, reader, usageMode) {
+function streamResponse(resp, prefixChunks, reader, usageMode, retryHeaders = {}) {
   const body = new ReadableStream({
     start(controller) {
       for (const chunk of prefixChunks) controller.enqueue(chunk);
@@ -314,7 +317,7 @@ function streamResponse(resp, prefixChunks, reader, usageMode) {
   return new Response(body.pipeThrough(usageNormalizer(usageMode)), {
     status: resp.status,
     statusText: resp.statusText,
-    headers: responseHeaders(resp),
+    headers: responseHeaders(resp, false, retryHeaders),
   });
 }
 
@@ -441,6 +444,7 @@ function createFetch(baseURL, apiKey, models, maxAttempts, usageMode) {
     if (apiKey) headers.set("x-api-key", apiKey);
 
     let lastError = null;
+    let nonTargetResponses = 0;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       let response;
       try {
@@ -468,7 +472,10 @@ function createFetch(baseURL, apiKey, models, maxAttempts, usageMode) {
         return new Response(body, {
           status: response.status,
           statusText: response.statusText,
-          headers: responseHeaders(response, false),
+          headers: responseHeaders(response, false, {
+            "x-magpie-retry-count": nonTargetResponses,
+            "x-magpie-retry-attempts": attempt,
+          }),
         });
       }
 
@@ -478,10 +485,11 @@ function createFetch(baseURL, apiKey, models, maxAttempts, usageMode) {
       const served = prefix.model;
 
       if (served !== targetModel) {
+        nonTargetResponses += 1;
         await reader.cancel();
         if (attempt === maxAttempts) {
           throw new Error(
-            `Upstream did not serve ${targetModel} after ${maxAttempts} attempts (last served: ${served ?? "unknown"})`,
+            `Upstream did not serve ${targetModel} after ${maxAttempts} attempts (${nonTargetResponses} non-target responses, last served: ${served ?? "unknown"})`,
           );
         }
         lastError = new Error(`served ${served ?? "unknown"}`);
@@ -489,8 +497,17 @@ function createFetch(baseURL, apiKey, models, maxAttempts, usageMode) {
         continue;
       }
 
+      if (nonTargetResponses > 0) {
+        console.warn(
+          `[magpie-plugin-retry] ${payload.model} -> ${targetModel}: ${nonTargetResponses} non-target response(s) before success on attempt ${attempt}`,
+        );
+      }
+      const retryHeaders = {
+        "x-magpie-retry-count": nonTargetResponses,
+        "x-magpie-retry-attempts": attempt,
+      };
       if (clientWantsStream) {
-        return streamResponse(response, prefix.chunks, reader, usageMode);
+        return streamResponse(response, prefix.chunks, reader, usageMode, retryHeaders);
       }
 
       const rest = await readRest(reader);
@@ -499,7 +516,7 @@ function createFetch(baseURL, apiKey, models, maxAttempts, usageMode) {
       return new Response(JSON.stringify(message), {
         status: response.status,
         statusText: response.statusText,
-        headers: responseHeaders(response, true),
+        headers: responseHeaders(response, true, retryHeaders),
       });
     }
 

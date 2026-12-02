@@ -125,6 +125,8 @@ test("streaming request retries until the target model answers", async () => {
     assert.equal(upstream.requests.length, 3);
     assert.equal(upstream.requests[0].body.stream, true);
     assert.equal(upstream.requests[0].headers["x-api-key"], "test-key");
+    assert.equal(response.headers.get("x-magpie-retry-count"), "2");
+    assert.equal(response.headers.get("x-magpie-retry-attempts"), "3");
   } finally {
     await upstream.close();
   }
@@ -169,6 +171,8 @@ test("streaming response normalizes whole-prompt usage before Magpie counts it",
       .map((data) => JSON.parse(data));
     const start = events.find((event) => event.type === "message_start");
 
+    assert.equal(response.headers.get("x-magpie-retry-count"), "0");
+    assert.equal(response.headers.get("x-magpie-retry-attempts"), "1");
     assert.equal(start.message.usage.input_tokens, 50);
     assert.equal(start.message.usage.cache_read_input_tokens, 900);
     assert.equal(start.message.usage.cache_creation_input_tokens, 50);
@@ -205,6 +209,8 @@ test("non-streaming client gets aggregated Anthropic Messages JSON", async () =>
     assert.equal(message.usage.output_tokens, 2);
     assert.equal(upstream.requests.length, 3);
     assert.equal(upstream.requests[0].body.stream, true);
+    assert.equal(response.headers.get("x-magpie-retry-count"), "2");
+    assert.equal(response.headers.get("x-magpie-retry-attempts"), "3");
   } finally {
     await upstream.close();
   }
@@ -327,7 +333,7 @@ test("reports exhaustion instead of passing a non-target model through", async (
           }),
         }),
       ),
-      /after 2 attempts/,
+      /after 2 attempts \(2 non-target responses, last served: deepseek-v4-flash\)/,
     );
     assert.equal(upstream.requests.length, 2);
   } finally {
